@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Antirruido (prototipo)</title>
+<style>
+body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px}
+button{font-size:1rem;padding:10px 14px;margin:4px 4px 4px 0}
+canvas{width:100%;height:180px;background:#000}
+input[type=range]{width:100%}
+input[type=number]{font-size:1rem;width:7em;padding:6px}
+.box{border-top:1px solid #444;padding:10px 0}
+b{color:#6f6}
+</style>
+</head>
+<body>
+<h2>Antirruido (prototipo)</h2>
+
+<div class="box">
+  <button id="mic">1. Activar micrófono</button>
+  <canvas id="cv" width="700" height="180"></canvas>
+  <div>Pico (50-4000 Hz): <b id="peak">-</b></div>
+  <button id="use">Usar este pico</button>
+</div>
+
+<div class="box">
+  <label>Frecuencia (Hz) <input id="f" type="number" min="50" max="4000" step="0.05" value="200"></label>
+  <p>Fase: <b id="pv">0</b>°<input id="p" type="range" min="0" max="359" step="1" value="0"></p>
+  <p>Volumen: <b id="gv">2</b>%<input id="g" type="range" min="0" max="40" step="0.5" value="2"></p>
+  <button id="tone">2. Tono ON</button>
+</div>
+
+<div class="box">
+  <div>Nivel en esa frecuencia: <b id="lvl">-</b> dB</div>
+  <button id="ref">3. Guardar referencia (apaga el tono)</button>
+  <div>Cambio respecto a la referencia: <b id="diff">-</b></div>
+  <button id="auto">4. Ajuste automático</button>
+  <div id="msg"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let ctx, an, osc, delay, gain, ref = null, running = false;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const freq = () => Math.min(4000, Math.max(50, +$('f').value || 200));
+
+function audio() {
+  if (!ctx) ctx = new AudioContext();
+  ctx.resume();
+}
+
+$('mic').onclick = async () => {
+  if (an) return;
+  try {
+    audio();
+    const s = await navigator.mediaDevices.getUserMedia({audio: {
+      echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
+    an = ctx.createAnalyser();
+    an.fftSize = 32768;
+    an.smoothingTimeConstant = 0.8;
+    ctx.createMediaStreamSource(s).connect(an);
+    draw();
+    setInterval(() => {
+      const db = level();
+      $('lvl').textContent = db.toFixed(1);
+      if (ref && ref.f === freq()) {
+        const d = db - ref.db;
+        $('diff').textContent = (d > 0 ? '+' : '') + d.toFixed(1) + ' dB';
+      } else $('diff').textContent = '-';
+    }, 500);
+  } catch (e) { alert('Sin micrófono: ' + e.message); }
+};
+
+let peakF = null;
+function draw() {
+  const data = new Float32Array(an.frequencyBinCount);
+  an.getFloatFrequencyData(data);
+  const hz = ctx.sampleRate / an.fftSize;
+  const a = Math.ceil(50 / hz), b = Math.floor(4000 / hz);
+  const c = $('cv').getContext('2d');
+  c.clearRect(0, 0, 700, 180);
+  c.fillStyle = '#6f6';
+  let m = a;
+  const col = new Array(700).fill(-120);
+  for (let i = a; i <= b; i++) {
+    if (data[i] > data[m]) m = i;
+    const x = Math.floor((i - a) / (b - a) * 699);
+    col[x] = Math.max(col[x], data[i]);
+  }
+  col.forEach((v, x) => {
+    const h = Math.max(0, (v + 120) * 1.6);
+    c.fillRect(x, 180 - h, 1, h);
+  });
+  const l = data[m - 1], k = data[m], r = data[m + 1];
+  const off = 0.5 * (l - r) / (l - 2 * k + r) || 0;
+  peakF = (m + off) * hz;
+  const sorted = Array.from(data.slice(a, b)).sort((x, y) => x - y);
+  const prom = k - sorted[sorted.length >> 1];
+  $('peak').textContent = peakF.toFixed(1) + ' Hz, destaca ' + prom.toFixed(0) + ' dB';
+  requestAnimationFrame(draw);
+}
+
+// Nivel exacto en la frecuencia elegida (ventana de Hann)
+function level() {
+  const n = an.fftSize, x = new Float32Array(n);
+  an.getFloatTimeDomainData(x);
+  const w = 2 * Math.PI * freq() / ctx.sampleRate;
+  let re = 0, im = 0;
+  for (let i = 0; i < n; i++) {
+    const v = x[i] * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / n));
+    re += v * Math.cos(w * i);
+    im += v * Math.sin(w * i);
+  }
+  return 20 * Math.log10(4 * Math.hypot(re, im) / n + 1e-9);
+}
+
+function update() {
+  $('pv').textContent = (+$('p').value).toFixed(0);
+  $('gv').textContent = (+$('g').value).toFixed(1);
+  if (!osc) return;
+  const t = ctx.currentTime;
+  osc.frequency.setTargetAtTime(freq(), t, 0.05);
+  delay.delayTime.setTargetAtTime((+$('p').value / 360) / freq(), t, 0.05);
+  gain.gain.setTargetAtTime(+$('g').value / 100, t, 0.05);
+}
+['f', 'p', 'g'].forEach(id => $(id).oninput = update);
+
+function stopTone() {
+  running = false;
+  if (!osc) return;
+  osc.stop(); gain.disconnect(); osc = null;
+  $('tone').textContent = '2. Tono ON';
+}
+
+$('tone').onclick = () => {
+  if (osc) return stopTone();
+  audio();
+  osc = ctx.createOscillator();
+  delay = ctx.createDelay(1);
+  gain = ctx.createGain();
+  gain.gain.value = 0;
+  osc.connect(delay).connect(gain).connect(ctx.destination);
+  update();
+  osc.start();
+  $('tone').textContent = 'PARAR tono';
+};
+
+$('use').onclick = () => {
+  if (peakF) { $('f').value = peakF.toFixed(2); update(); }
+};
+
+$('ref').onclick = async () => {
+  if (!an) return alert('Activa primero el micrófono');
+  stopTone();
+  $('msg').textContent = 'Midiendo...';
+  await sleep(1500);
+  let s = 0;
+  for (let i = 0; i < 6; i++) { s += level(); await sleep(400); }
+  ref = {f: freq(), db: s / 6};
+  $('msg').textContent = 'Referencia: ' + ref.db.toFixed(1) + ' dB';
+};
+
+async function measure() {
+  await sleep(1000);
+  let s = 0;
+  for (let i = 0; i < 3; i++) { s += level(); await sleep(250); }
+  return s / 3;
+}
+
+// Prueba cambios pequeños y se queda solo con los que bajan el nivel
+$('auto').onclick = async () => {
+  if (running) { running = false; return; }
+  if (!an || !osc) return alert('Activa el micrófono y el tono');
+  running = true;
+  $('auto').textContent = 'Parar ajuste';
+  const step = {p: 60, g: 2};
+  while (running) {
+    for (const id of ['p', 'g']) {
+      let better = false;
+      for (const dir of [1, -1]) {
+        if (!running) break;
+        const old = +$(id).value;
+        const before = await measure();
+        if (!running) break;
+        let v = old + dir * step[id];
+        if (id === 'p') v = (v + 360) % 360;
+        $(id).value = v; update();
+        const after = await measure();
+        $('msg').textContent = 'Ajustando... ' + after.toFixed(1) + ' dB';
+        if (after < before - 0.3) { better = true; break; }
+        $(id).value = old; update();
+      }
+      step[id] = better ? step[id] : Math.max(step[id] / 2, id === 'p' ? 5 : 0.5);
+    }
+  }
+  $('auto').textContent = '4. Ajuste automático';
+  $('msg').textContent = 'Ajuste parado';
+};
+</script>
+</body>
+</html>
