@@ -3,172 +3,100 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Antirruido adaptativo</title>
+<title>Grabador de medidas</title>
 <style>
-body{font-family:sans-serif;background:#111;color:#eee;padding:16px;margin:0}
-button{font-size:1rem;padding:10px 14px;margin:4px 4px 4px 0}
-td,th{padding:4px 8px;text-align:right}
+body{font-family:sans-serif;background:#111;color:#eee;padding:16px}
+button,a{font-size:1.1rem;padding:10px 14px;display:inline-block;margin:6px 0;color:#6f6}
+button{color:#000}
+pre{white-space:pre-wrap}
 </style>
 </head>
 <body>
-<h2>Antirruido adaptativo</h2>
-<p>Altavoz por cable, volumen del móvil medio, móvil quieto.</p>
-<button id="go">Iniciar</button><button id="stop">Parar</button>
+<h2>Grabador de medidas (45 s)</h2>
+<p>Minera encendida, altavoz por cable, móvil quieto. No hables.</p>
+<button id="go">Grabar</button>
 <p id="msg">-</p>
-<table><thead><tr><th>Hz</th><th>Cambio dB</th><th>Salida %</th><th>Estado</th></tr></thead><tbody id="tb"></tbody></table>
+<a id="dl"></a>
+<pre id="info"></pre>
 
 <script id="wk" type="javascript/worklet">
-const N = 8192, MAXA = 0.12, TEST = 0.04, MU = 0.25, TAU = 2 * Math.PI;
-const sub = (a, b) => [a[0] - b[0], a[1] - b[1]];
-const mul = (a, b) => [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
-const div = (a, b) => { const d = b[0] * b[0] + b[1] * b[1]; return mul(a, [b[0] / d, -b[1] / d]); };
-const abs = a => Math.hypot(a[0], a[1]);
-const mean = l => l.reduce((s, a) => [s[0] + a[0] / l.length, s[1] + a[1] / l.length], [0, 0]);
-
-class ANC extends AudioWorkletProcessor {
-  constructor(o) {
-    super();
-    this.t = o.processorOptions.freqs.map(f => ({f, ph: 0, U: [0, 0], cur: [0, 0],
-      re: 0, im: 0, Y: [0, 0], base: 0, bad: 0, state: 'midiendo'}));
-    this.n = 0;
-    this.job = this.script();
-    this.job.next();
+const TAU = 2 * Math.PI, END = 45;
+// 0-20 s silencio, 20-25 s barridos, 25-35 s tono 300 Hz, 35-45 s tono 800 Hz
+function signal(t) {
+  const env = (u, len) => Math.max(0, Math.min(1, u / 0.02, (len - u) / 0.02));
+  if (t >= 20 && t < 25) {
+    const u = (t - 20) % 1;
+    return u < 0.2 ? 0.1 * env(u, 0.2) * Math.sin(TAU * (200 * u + 4500 * u * u)) : 0;
   }
-  // Cada yield entrega un bloque ya estabilizado (se descarta el anterior)
-  *settled() { yield; yield; }
-  *script() {
-    // 1. Afinar la frecuencia según cómo gira la fase, sin emitir
-    for (let pass = 0; pass < 3; pass++) {
-      const hist = this.t.map(() => []);
-      for (let b = 0; b < 12; b++) { yield; this.t.forEach((t, i) => hist[i].push(t.Y)); }
-      this.t.forEach((t, i) => {
-        let s = [0, 0];
-        for (let b = 1; b < hist[i].length; b++) {
-          const p = hist[i][b - 1], c = mul(hist[i][b], [p[0], -p[1]]);
-          s = [s[0] + c[0], s[1] + c[1]];
-        }
-        t.f += Math.atan2(s[1], s[0]) * sampleRate / (TAU * N);
-      });
-    }
-    // 2. Medir la respuesta altavoz -> micro de cada tono
-    for (const t of this.t) {
-      const H = [];
-      let base = 0;
-      for (let r = 0; r < 6; r++) {
-        t.U = [0, 0]; yield* this.settled(); const off1 = t.Y;
-        t.U = [TEST, 0]; yield* this.settled(); const on = t.Y;
-        t.U = [0, 0]; yield* this.settled(); const off2 = t.Y;
-        const d = mean([off1, off2]);
-        H.push(div(sub(on, d), [TEST, 0]));
-        base += abs(d) / 6;
-      }
-      const h = mean(H);
-      const spread = Math.sqrt(H.reduce((s, x) => s + abs(sub(x, h)) ** 2, 0) / H.length);
-      t.base = base;
-      if (spread < 0.5 * abs(h)) { t.H = h; t.state = 'listo'; }
-      else t.state = 'descartado: medida inestable';
-    }
-    // 3. Corrección continua: U = U - mu * residuo / H
-    while (true) {
-      yield* this.settled();
-      for (const t of this.t) {
-        if (!t.H) continue;
-        t.state = 'corrigiendo';
-        const step = div(t.Y, t.H);
-        let U = [0.998 * t.U[0] - MU * step[0], 0.998 * t.U[1] - MU * step[1]];
-        const a = abs(U);
-        if (a > MAXA) { U = [U[0] * MAXA / a, U[1] * MAXA / a]; t.state = 'al límite de volumen'; }
-        t.U = U;
-        t.bad = abs(t.Y) > 1.6 * t.base ? t.bad + 1 : 0;
-        if (t.bad > 6) { t.H = null; t.U = [0, 0]; t.state = 'parado: empeoraba'; }
-      }
-    }
-  }
+  if (t >= 25 && t < 35) return 0.05 * env(t - 25, 10) * Math.sin(TAU * 300 * (t - 25));
+  if (t >= 35 && t < END) return 0.05 * env(t - 35, 10) * Math.sin(TAU * 800 * (t - 35));
+  return 0;
+}
+class Rec extends AudioWorkletProcessor {
+  constructor() { super(); this.n = 0; this.done = false; }
   process(inputs, outputs) {
-    const x = inputs[0][0], out = outputs[0];
-    for (let i = 0; i < out[0].length; i++) {
-      const v = x ? x[i] : 0, w = 0.5 - 0.5 * Math.cos(TAU * this.n / N);
-      let y = 0;
-      for (const t of this.t) {
-        const c = Math.cos(t.ph), s = Math.sin(t.ph);
-        t.re += v * w * c; t.im -= v * w * s;
-        t.cur[0] += (t.U[0] - t.cur[0]) * 0.003;
-        t.cur[1] += (t.U[1] - t.cur[1]) * 0.003;
-        y += t.cur[0] * c - t.cur[1] * s;
-        t.ph = (t.ph + TAU * t.f / sampleRate) % TAU;
-      }
-      for (const ch of out) ch[i] = y;
-      if (++this.n === N) {
-        this.n = 0;
-        for (const t of this.t) { t.Y = [4 * t.re / N, 4 * t.im / N]; t.re = t.im = 0; }
-        this.job.next();
-        this.port.postMessage(this.t.map(t => ({f: t.f, state: t.state, out: abs(t.U),
-          db: t.base ? 20 * Math.log10((abs(t.Y) + 1e-9) / t.base) : null})));
-      }
+    if (this.done) return false;
+    const x = inputs[0][0], out = outputs[0], len = out[0].length;
+    const mic = new Float32Array(len), emit = new Float32Array(len);
+    for (let i = 0; i < len; i++, this.n++) {
+      mic[i] = x ? x[i] : 0;
+      emit[i] = signal(this.n / sampleRate);
+      for (const ch of out) ch[i] = emit[i];
     }
+    this.done = this.n >= END * sampleRate;
+    this.port.postMessage({mic, emit, t: this.n / sampleRate, done: this.done});
     return true;
   }
 }
-registerProcessor('anc', ANC);
+registerProcessor('rec', Rec);
 </script>
 
 <script>
 const $ = id => document.getElementById(id);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-let ctx, stream;
-
-function stop() {
-  if (ctx) ctx.close();
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  ctx = stream = null;
-  $('msg').textContent = 'Parado';
-}
-$('stop').onclick = stop;
-
-// Hasta 4 picos que destacan, separados al menos 20 Hz
-function findPeaks(db, hz) {
-  const c = [], a = Math.ceil(80 / hz), b = Math.floor(2000 / hz), w = Math.round(40 / hz);
-  for (let i = a; i <= b; i++) {
-    if (db[i] <= db[i - 1] || db[i] < db[i + 1]) continue;
-    const near = Array.from(db.slice(Math.max(0, i - w), i + w)).sort((x, y) => x - y);
-    if (db[i] - near[near.length >> 1] < 10) continue;
-    const l = db[i - 1], k = db[i], r = db[i + 1];
-    c.push({f: (i + (0.5 * (l - r) / (l - 2 * k + r) || 0)) * hz, db: k});
-  }
-  const sel = [];
-  for (const p of c.sort((x, y) => y.db - x.db))
-    if (sel.length < 4 && sel.every(q => Math.abs(q.f - p.f) > 20)) sel.push(p);
-  return sel.map(p => p.f);
+function wav(blocks, rate) {
+  const n = blocks.reduce((s, b) => s + b.mic.length, 0);
+  const v = new DataView(new ArrayBuffer(44 + 4 * n));
+  const text = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); v.setUint32(4, 36 + 4 * n, true); text(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 4, true);
+  v.setUint16(32, 4, true); v.setUint16(34, 16, true);
+  text(36, 'data'); v.setUint32(40, 4 * n, true);
+  let o = 44;
+  const put = s => { v.setInt16(o, Math.max(-1, Math.min(1, s)) * 32767, true); o += 2; };
+  for (const b of blocks) for (let i = 0; i < b.mic.length; i++) { put(b.mic[i]); put(b.emit[i]); }
+  return new Blob([v.buffer], {type: 'audio/wav'});
 }
 
 $('go').onclick = async () => {
-  if (ctx) return;
+  $('go').disabled = true;
   try {
-    const c = ctx = new AudioContext({latencyHint: 'interactive'});
-    await c.resume();
-    stream = await navigator.mediaDevices.getUserMedia({audio: {
+    const ctx = new AudioContext();
+    await ctx.resume();
+    const stream = await navigator.mediaDevices.getUserMedia({audio: {
       echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
-    const src = c.createMediaStreamSource(stream);
-    const an = c.createAnalyser();
-    an.fftSize = 32768; an.smoothingTimeConstant = 0.9;
-    src.connect(an);
-    $('msg').textContent = 'Buscando picos...';
-    const data = new Float32Array(an.frequencyBinCount);
-    for (let i = 0; i < 40; i++) { await sleep(100); an.getFloatFrequencyData(data); }
-    const freqs = findPeaks(data, c.sampleRate / an.fftSize);
-    if (!freqs.length) { stop(); $('msg').textContent = 'No hay picos que destaquen 10 dB'; return; }
     const url = URL.createObjectURL(new Blob([$('wk').textContent], {type: 'text/javascript'}));
-    await c.audioWorklet.addModule(url);
-    const node = new AudioWorkletNode(c, 'anc', {outputChannelCount: [2],
-      channelCount: 1, channelCountMode: 'explicit', processorOptions: {freqs}});
-    src.connect(node).connect(c.destination);
+    await ctx.audioWorklet.addModule(url);
+    const node = new AudioWorkletNode(ctx, 'rec', {outputChannelCount: [2],
+      channelCount: 1, channelCountMode: 'explicit'});
+    ctx.createMediaStreamSource(stream).connect(node).connect(ctx.destination);
+    const s = stream.getAudioTracks()[0].getSettings();
+    $('info').textContent = JSON.stringify({rate: ctx.sampleRate, base: ctx.baseLatency,
+      salida: ctx.outputLatency, mic: stream.getAudioTracks()[0].label, ajustes: s}, null, 1);
+    const blocks = [];
     node.port.onmessage = e => {
-      $('msg').textContent = 'En marcha. Calibrar tarda cerca de 1 minuto.';
-      $('tb').innerHTML = e.data.map(t => '<tr><td>' + t.f.toFixed(2) + '</td><td>' +
-        (t.db === null ? '-' : t.db.toFixed(1)) + '</td><td>' + (100 * t.out).toFixed(1) +
-        '</td><td>' + t.state + '</td></tr>').join('');
+      blocks.push(e.data);
+      $('msg').textContent = 'Grabando ' + e.data.t.toFixed(0) + ' / 45 s';
+      if (!e.data.done) return;
+      stream.getTracks().forEach(t => t.stop());
+      $('dl').href = URL.createObjectURL(wav(blocks, ctx.sampleRate));
+      $('dl').download = 'grabacion.wav';
+      $('dl').textContent = 'Descargar grabacion.wav';
+      $('msg').textContent = 'Listo';
+      ctx.close();
+      $('go').disabled = false;
     };
-  } catch (e) { stop(); $('msg').textContent = 'Error: ' + e.message; }
+  } catch (e) { $('msg').textContent = 'Error: ' + e.message; $('go').disabled = false; }
 };
 </script>
 </body>
